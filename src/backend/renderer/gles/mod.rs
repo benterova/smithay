@@ -16,7 +16,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex, RwLock, RwLockWriteGuard, TryLockError,
-        atomic::{AtomicBool, AtomicPtr, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
         mpsc::{self, Sender},
     },
 };
@@ -27,6 +27,7 @@ mod error;
 pub mod format;
 pub mod profiler;
 mod shaders;
+pub mod stats;
 mod texture;
 mod uniform;
 mod version;
@@ -40,7 +41,7 @@ pub use uniform::*;
 use crate::{backend::renderer::FrameContext, gpu_span_location};
 use profiler::SpanLocation;
 
-use self::version::GlVersion;
+use self::{stats::COUNTERS, version::GlVersion};
 
 use super::{
     Bind, Blit, BlitFrame, Color32F, ContextId, DebugFlags, ExportMem, Frame, ImportDma, ImportMem,
@@ -241,6 +242,7 @@ impl GlesTargetInternal<'_> {
 
     #[profiling::function]
     fn make_current(&self, gl: &ffi::Gles2, egl: &EGLContext) -> Result<(), MakeCurrentError> {
+        COUNTERS.binds.add();
         unsafe {
             if let GlesTargetInternal::Surface { surface, .. } = self {
                 egl.make_current_with_surface(surface)?;
@@ -381,6 +383,8 @@ impl GlesCleanup {
     }
 }
 
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
 /// A renderer utilizing OpenGL ES
 pub struct GlesRenderer {
     // state
@@ -409,6 +413,10 @@ pub struct GlesRenderer {
     dmabuf_cache: HashMap<WeakDmabuf, GlesTexture>,
     vbos: [ffi::types::GLuint; 2],
     vertices: Vec<f32>,
+    /// What the current frame reads
+    reads: Option<Arc<Reads>>,
+    /// Tells the contexts apart that share textures
+    id: u64,
     non_opaque_damage: Vec<Rectangle<i32, Physical>>,
     opaque_damage: Vec<Rectangle<i32, Physical>>,
 
@@ -749,6 +757,8 @@ impl GlesRenderer {
             buffers: Vec::new(),
             dmabuf_cache: std::collections::HashMap::new(),
             vertices: Vec::with_capacity(6 * 16),
+            reads: None,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             non_opaque_damage: Vec::with_capacity(16),
             opaque_damage: Vec::with_capacity(16),
 
@@ -769,10 +779,10 @@ impl GlesRenderer {
         }
 
         let bind = || {
-            let mut sync_lock = texture.0.sync.write().unwrap();
+            let mut sync_lock = lock_for_write(&texture.0.sync, self.id);
             let mut fbo = 0;
             unsafe {
-                sync_lock.wait_for_all(&self.gl);
+                sync_lock.wait_for_all(self.id, &self.gl, &self.egl);
                 self.gl.GenFramebuffers(1, &mut fbo as *mut _);
                 self.gl.BindFramebuffer(ffi::FRAMEBUFFER, fbo);
 
@@ -855,9 +865,14 @@ impl GlesRenderer {
         self.is_software
     }
 
+    fn gl_fence(&self) -> Fence {
+        Fence::new_gl(&self.gl, self.gles_cleanup().sender.clone())
+    }
+
     fn export_sync_point(&self) -> Option<SyncPoint> {
         if self.capabilities.contains(&Capability::ExportFence) {
             if let Ok(fence) = EGLFence::create(self.egl.display()) {
+                COUNTERS.fences.add();
                 unsafe {
                     self.gl.Flush();
                 }
@@ -961,9 +976,9 @@ impl ImportMemWl for GlesRenderer {
                     }),
             );
 
-            let mut sync_lock = texture.0.sync.write().unwrap();
+            let mut sync_lock = lock_for_write(&texture.0.sync, self.id);
             unsafe {
-                sync_lock.wait_for_all(&self.gl);
+                sync_lock.wait_for_all(self.id, &self.gl, &self.egl);
                 self.gl.BindTexture(ffi::TEXTURE_2D, texture.0.texture);
                 self.gl
                     .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE as i32);
@@ -972,6 +987,7 @@ impl ImportMemWl for GlesRenderer {
                 self.gl
                     .PixelStorei(ffi::UNPACK_ROW_LENGTH, stride / pixelsize as i32);
 
+                COUNTERS.uploads.add();
                 if upload_full || damage.is_empty() {
                     trace!("Uploading shm texture");
                     self.gl.TexImage2D(
@@ -1011,7 +1027,7 @@ impl ImportMemWl for GlesRenderer {
                 self.gl.BindTexture(ffi::TEXTURE_2D, 0);
 
                 if self.capabilities.contains(&Capability::Fencing) {
-                    sync_lock.update_write(&self.gl);
+                    sync_lock.update_write(self.id, self.gl_fence());
                 } else if self.egl.is_shared() {
                     self.gl.Finish();
                 }
@@ -1089,6 +1105,7 @@ impl ImportMem for GlesRenderer {
                     .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE as i32);
                 self.gl
                     .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::CLAMP_TO_EDGE as i32);
+                COUNTERS.uploads.add();
                 self.gl.TexImage2D(
                     ffi::TEXTURE_2D,
                     0,
@@ -1105,7 +1122,7 @@ impl ImportMem for GlesRenderer {
 
             let mut sync = RwLock::<TextureSync>::default();
             if self.capabilities.contains(&Capability::Fencing) {
-                sync.get_mut().unwrap().update_write(&self.gl);
+                sync.get_mut().unwrap().update_write(self.id, self.gl_fence());
             } else if self.egl.is_shared() {
                 unsafe {
                     self.gl.Finish();
@@ -1153,10 +1170,10 @@ impl ImportMem for GlesRenderer {
             return Err(GlesError::UnexpectedSize);
         }
 
-        let mut sync_lock = texture.0.sync.write().unwrap();
+        let mut sync_lock = lock_for_write(&texture.0.sync, self.id);
         unsafe {
             self.egl.make_current()?;
-            sync_lock.wait_for_all(&self.gl);
+            sync_lock.wait_for_all(self.id, &self.gl, &self.egl);
             self.gl.BindTexture(ffi::TEXTURE_2D, texture.0.texture);
             self.gl
                 .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE as i32);
@@ -1165,6 +1182,7 @@ impl ImportMem for GlesRenderer {
             self.gl.PixelStorei(ffi::UNPACK_ROW_LENGTH, texture.0.size.w);
             self.gl.PixelStorei(ffi::UNPACK_SKIP_PIXELS, region.loc.x);
             self.gl.PixelStorei(ffi::UNPACK_SKIP_ROWS, region.loc.y);
+            COUNTERS.uploads.add();
             self.gl.TexSubImage2D(
                 ffi::TEXTURE_2D,
                 0,
@@ -1182,7 +1200,7 @@ impl ImportMem for GlesRenderer {
             self.gl.BindTexture(ffi::TEXTURE_2D, 0);
 
             if self.capabilities.contains(&Capability::Fencing) {
-                sync_lock.update_write(&self.gl);
+                sync_lock.update_write(self.id, self.gl_fence());
             } else if self.egl.is_shared() {
                 self.gl.Finish();
             }
@@ -1288,6 +1306,7 @@ impl ImportDma for GlesRenderer {
         }
 
         self.existing_dmabuf_texture(buffer)?.map(Ok).unwrap_or_else(|| {
+            COUNTERS.imports.add();
             let is_external = !self.egl.dmabuf_render_formats().contains(&buffer.format());
             let image = self
                 .egl
@@ -2565,10 +2584,6 @@ impl GlesFrame<'_, '_> {
             self.renderer.gl.Disable(ffi::BLEND);
         }
 
-        if let GlesTargetInternal::Texture { sync_lock, .. } = &mut self.target.0 {
-            sync_lock.update_write(&self.renderer.gl);
-        }
-
         // delayed destruction until the next frame rendering.
         {
             let scope = self
@@ -2584,9 +2599,27 @@ impl GlesFrame<'_, '_> {
             self.renderer.profiler.exit(&self.renderer.gl, span);
         }
 
+        // One fence for all of the frame, as each one can cost a submission.
+        let sync_point = self.renderer.export_sync_point();
+        COUNTERS.frames.add();
+        let reads = self.renderer.reads.take();
+        let is_texture = matches!(self.target.0, GlesTargetInternal::Texture { .. });
+        if (reads.is_some() || is_texture) && self.renderer.capabilities.contains(&Capability::Fencing) {
+            let fence = (sync_point.as_ref())
+                .and_then(|sync| sync.get::<EGLFence>())
+                .map(|fence| Fence::Egl(fence.clone()))
+                .unwrap_or_else(|| self.renderer.gl_fence());
+            if let Some(reads) = reads {
+                reads.finish(fence.clone());
+            }
+            if let GlesTargetInternal::Texture { sync_lock, .. } = &mut self.target.0 {
+                sync_lock.update_write(self.renderer.id, fence);
+            }
+        }
+
         // if we support egl fences we should use it
-        if let Some(sync_point) = self.renderer.export_sync_point() {
-            // Sync after glFlush in export_sync_point() and right before returning.
+        if let Some(sync_point) = sync_point {
+            // Sync after glFlush in export_sync_point().
             self.renderer.profiler.sync_gpu(&self.renderer.gl);
             return Ok(sync_point);
         }
@@ -2682,6 +2715,7 @@ impl GlesFrame<'_, '_> {
             .profiler
             .scope(gpu_span_location!("draw_solid"), &self.renderer.gl);
         unsafe {
+            COUNTERS.other_draws.add();
             gl.UseProgram(self.renderer.solid_program.program);
             gl.Uniform4f(
                 self.renderer.solid_program.uniform_color,
@@ -2978,7 +3012,8 @@ impl GlesFrame<'_, '_> {
         let gl = &self.renderer.gl;
         let sync_lock = tex.0.sync.read().unwrap();
         unsafe {
-            sync_lock.wait_for_upload(gl);
+            sync_lock.wait_for_write(self.renderer.id, gl, &self.renderer.egl);
+            COUNTERS.texture_draws.add();
             let scope = self
                 .renderer
                 .profiler
@@ -3095,7 +3130,8 @@ impl GlesFrame<'_, '_> {
             drop(scope);
 
             if self.renderer.capabilities.contains(&Capability::Fencing) {
-                sync_lock.update_read(gl);
+                let id = self.renderer.id;
+                sync_lock.update_read(self.renderer.reads.get_or_insert_with(|| Reads::new(id)));
             } else if self.renderer.egl.is_shared() {
                 gl.Finish();
             };
@@ -3187,6 +3223,7 @@ impl GlesFrame<'_, '_> {
                 .renderer
                 .profiler
                 .scope(gpu_span_location!("render_pixel_shader_to"), gl);
+            COUNTERS.other_draws.add();
             gl.UseProgram(program.program);
 
             gl.UniformMatrix3fv(program.uniform_matrix, 1, ffi::FALSE, matrix.as_ref().as_ptr());

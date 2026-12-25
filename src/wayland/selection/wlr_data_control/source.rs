@@ -82,6 +82,7 @@ where
             .unwrap()
             .borrow_mut();
 
+        let mut gone = false;
         for target in [SelectionTarget::Primary, SelectionTarget::Clipboard] {
             let selection = match target {
                 SelectionTarget::Primary => seat_data.get_primary_selection(),
@@ -97,12 +98,17 @@ where
                             seat_data.set_primary_selection::<D>(&self.display_handle, None)
                         }
                         SelectionTarget::Clipboard => {
-                            seat_data.set_clipboard_selection::<D>(&self.display_handle, None)
+                            seat_data.set_clipboard_selection::<D>(&self.display_handle, None);
+                            gone = true;
                         }
                     }
                 }
                 _ => (),
             };
+        }
+        drop(seat_data);
+        if gone {
+            state.selection_source_gone(SelectionTarget::Clipboard, seat.clone());
         }
     }
 }

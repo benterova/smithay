@@ -36,6 +36,11 @@ pub trait SelectionHandler: Sized + SeatHandler {
     #[allow(unused_variables)]
     fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, seat: Seat<Self>) {}
 
+    /// The source of the current selection is gone, usually because its client exited. The selection is
+    /// already empty; the compositor may set one of its own to keep what was copied.
+    #[allow(unused_variables)]
+    fn selection_source_gone(&mut self, ty: SelectionTarget, seat: Seat<Self>) {}
+
     /// A client requested to read the server-set selection.
     ///
     /// * `mime_type` - the requested mime type

@@ -103,7 +103,9 @@ where
             Some(OfferReplySource::Client(SelectionSourceProvider::DataDevice(set_source)))
                 if set_source == source =>
             {
-                seat_data.set_clipboard_selection::<D>(&self.display_handle, None)
+                seat_data.set_clipboard_selection::<D>(&self.display_handle, None);
+                drop(seat_data);
+                state.selection_source_gone(crate::wayland::selection::SelectionTarget::Clipboard, seat.clone());
             }
             _ => (),
         }

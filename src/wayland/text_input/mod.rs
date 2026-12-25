@@ -59,6 +59,7 @@ use crate::{
     wayland::{Dispatch2, GlobalData, GlobalDispatch2},
 };
 
+pub use text_input_handle::CursorPlace;
 pub use text_input_handle::TextInputHandle;
 pub use text_input_handle::TextInputUserData;
 
@@ -72,6 +73,9 @@ mod text_input_handle;
 pub trait TextInputActivation {
     /// Code to run after text input is activated
     fn activated(&mut self, _content_type: Option<(ContentHint, ContentPurpose)>) {}
+
+    /// Code to run after the client has committed new state for the active text input
+    fn updated(&mut self) {}
 
     /// Code to run after text input is deactivated
     fn deactivated(&mut self) {}
@@ -167,8 +171,8 @@ where
                     },
                 );
                 handle.add_instance(&instance);
-                if input_method_handle.has_instance() {
-                    handle.enter();
+                if input_method_handle.has_instance() || handle.compositor_input_method() {
+                    handle.enter_instance(&instance);
                 }
             }
             zwp_text_input_manager_v3::Request::Destroy => {

@@ -80,7 +80,8 @@ impl PopupKind {
         }
     }
 
-    fn location(&self) -> Point<i32, Logical> {
+    /// Returns the location of the geometry relative to the one of the parent
+    pub fn location(&self) -> Point<i32, Logical> {
         match *self {
             PopupKind::Xdg(ref t) => {
                 t.with_committed_state(|current| current.map(|state| state.geometry.loc).unwrap_or_default())

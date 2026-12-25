@@ -769,6 +769,26 @@ impl EGLDisplay {
             format.code as u32 as i32,
         ]);
 
+        // Without a hint drivers convert with BT.601, which gives high definition videos wrong colors.
+        // The sizes are those that GStreamer and FFmpeg use for videos that do not name their colors.
+        if matches!(format.code, Fourcc::Nv12 | Fourcc::P010 | Fourcc::Yuv420) {
+            const YUV_COLOR_SPACE_HINT_EXT: i32 = 0x327B;
+            const SAMPLE_RANGE_HINT_EXT: i32 = 0x327C;
+            const ITU_REC601_EXT: i32 = 0x327F;
+            const ITU_REC709_EXT: i32 = 0x3280;
+            const YUV_NARROW_RANGE_EXT: i32 = 0x3283;
+            out.extend([
+                YUV_COLOR_SPACE_HINT_EXT,
+                if dmabuf.height() > 576 {
+                    ITU_REC709_EXT
+                } else {
+                    ITU_REC601_EXT
+                },
+                SAMPLE_RANGE_HINT_EXT,
+                YUV_NARROW_RANGE_EXT,
+            ]);
+        }
+
         let names = [
             [
                 ffi::egl::DMA_BUF_PLANE0_FD_EXT,

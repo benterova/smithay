@@ -1,7 +1,10 @@
 use ffi::Gles2;
 
-use super::*;
-use std::sync::Arc;
+use super::{stats::COUNTERS, *};
+use std::{
+    sync::{Arc, Condvar},
+    time::Duration,
+};
 
 /// A handle to a GLES texture
 ///
@@ -62,62 +65,164 @@ impl GlesTexture {
     }
 }
 
-#[derive(Debug, Default)]
-pub(super) struct TextureSync {
-    read_sync: Mutex<Option<ffi::types::GLsync>>,
-    write_sync: Mutex<Option<ffi::types::GLsync>>,
+/// Commands of one context up to a certain point
+#[derive(Debug, Clone)]
+pub(super) enum Fence {
+    Gl(Arc<GlFence>),
+    Egl(EGLFence),
 }
 
-unsafe fn wait_for_syncpoint(sync: &mut Option<ffi::types::GLsync>, gl: &Gles2) {
-    if let Some(sync_obj) = *sync {
-        match gl.ClientWaitSync(sync_obj, 0, 0) {
-            ffi::ALREADY_SIGNALED | ffi::CONDITION_SATISFIED => {
-                let _ = sync.take();
-                gl.DeleteSync(sync_obj);
-            }
-            _ => {
-                gl.WaitSync(sync_obj, 0, ffi::TIMEOUT_IGNORED);
-            }
-        };
+#[derive(Debug)]
+pub(super) struct GlFence {
+    sync: ffi::types::GLsync,
+    destruction_callback_sender: Sender<CleanupResource>,
+}
+unsafe impl Send for GlFence {}
+unsafe impl Sync for GlFence {}
+
+impl Drop for GlFence {
+    fn drop(&mut self) {
+        let _ = self
+            .destruction_callback_sender
+            .send(CleanupResource::Sync(self.sync as *const _));
     }
+}
+
+impl Fence {
+    /// Drivers submit everything they have for this if the context is shared, so it is expensive.
+    pub(super) fn new_gl(gl: &Gles2, destruction_callback_sender: Sender<CleanupResource>) -> Self {
+        COUNTERS.fences.add();
+        Fence::Gl(Arc::new(GlFence {
+            sync: unsafe { gl.FenceSync(ffi::SYNC_GPU_COMMANDS_COMPLETE, 0) },
+            destruction_callback_sender,
+        }))
+    }
+
+    /// Later commands of the current context wait for it. Returns `true` if it has been reached already.
+    fn wait(&self, gl: &Gles2, egl: &EGLContext) -> bool {
+        let is_reached = match self {
+            Fence::Gl(fence) => {
+                let status = unsafe { gl.ClientWaitSync(fence.sync, 0, 0) };
+                matches!(status, ffi::ALREADY_SIGNALED | ffi::CONDITION_SATISFIED)
+            }
+            Fence::Egl(fence) => matches!(fence.client_wait(Some(Duration::ZERO), false), Ok(true)),
+        };
+        if is_reached {
+            return true;
+        }
+        COUNTERS.waits.add();
+        match self {
+            Fence::Gl(fence) => unsafe { gl.WaitSync(fence.sync, 0, ffi::TIMEOUT_IGNORED) },
+            Fence::Egl(fence) => {
+                if fence.wait(egl.display()).is_err() {
+                    let _ = fence.client_wait(None, false);
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Everything one renderer reads until it finishes its frame, which gets a single fence.
+///
+/// A fence for each draw would be simpler, but with shared contexts it makes drivers submit each draw on
+/// its own. A tiled GPU then loads and stores the whole target every time.
+#[derive(Debug)]
+pub(super) struct Reads {
+    renderer: u64,
+    /// `None` until the frame is finished
+    fence: Mutex<Option<Fence>>,
+    finished: Condvar,
+}
+
+impl Reads {
+    pub(super) fn new(renderer: u64) -> Arc<Self> {
+        Arc::new(Self {
+            renderer,
+            fence: Mutex::new(None),
+            finished: Condvar::new(),
+        })
+    }
+
+    pub(super) fn finish(&self, fence: Fence) {
+        *self.fence.lock().unwrap() = Some(fence);
+        self.finished.notify_all();
+    }
+}
+
+/// A frame that takes longer has other problems than a torn texture.
+const FRAME_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// When other contexts may use a texture. Commands of the same context are in order anyway.
+#[derive(Debug, Default)]
+pub(super) struct TextureSync {
+    /// The last reads of each renderer
+    reads: Mutex<Vec<Arc<Reads>>>,
+    /// The last write, and the renderer that did it
+    write: Mutex<Option<(u64, Fence)>>,
 }
 
 impl TextureSync {
-    pub(super) fn wait_for_upload(&self, gl: &Gles2) {
-        unsafe {
-            wait_for_syncpoint(&mut self.write_sync.lock().unwrap(), gl);
+    pub(super) fn wait_for_write(&self, renderer: u64, gl: &Gles2, egl: &EGLContext) {
+        let mut write = self.write.lock().unwrap();
+        if let Some((writer, fence)) = &*write
+            && *writer != renderer
+            && fence.wait(gl, egl)
+        {
+            *write = None;
         }
     }
 
-    pub(super) fn update_read(&self, gl: &Gles2) {
-        let mut read_sync = self.read_sync.lock().unwrap();
-        if let Some(old) = read_sync.take() {
-            unsafe {
-                gl.WaitSync(old, 0, ffi::TIMEOUT_IGNORED);
-                gl.DeleteSync(old);
-            };
-        }
-        *read_sync = Some(unsafe { gl.FenceSync(ffi::SYNC_GPU_COMMANDS_COMPLETE, 0) });
-    }
-
-    pub(super) fn wait_for_all(&mut self, gl: &Gles2) {
-        unsafe {
-            wait_for_syncpoint(self.read_sync.get_mut().unwrap(), gl);
-            wait_for_syncpoint(self.write_sync.get_mut().unwrap(), gl);
+    /// The texture is read by the frame that `reads` belongs to.
+    pub(super) fn update_read(&self, reads: &Arc<Reads>) {
+        let mut last = self.reads.lock().unwrap();
+        match last.iter_mut().find(|last| last.renderer == reads.renderer) {
+            // What this context did before is done before.
+            Some(last) => {
+                if !Arc::ptr_eq(last, reads) {
+                    *last = reads.clone();
+                }
+            }
+            None => last.push(reads.clone()),
         }
     }
 
-    pub(super) fn update_write(&mut self, gl: &Gles2) {
-        let write_sync = self.write_sync.get_mut().unwrap();
-        if let Some(old) = write_sync.take() {
-            unsafe {
-                gl.WaitSync(old, 0, ffi::TIMEOUT_IGNORED);
-                gl.DeleteSync(old);
-            };
+    pub(super) fn wait_for_all(&mut self, renderer: u64, gl: &Gles2, egl: &EGLContext) {
+        for reads in self.reads.get_mut().unwrap().drain(..) {
+            if reads.renderer != renderer
+                && let Some(fence) = &*reads.fence.lock().unwrap()
+            {
+                fence.wait(gl, egl);
+            }
         }
-
-        *write_sync = Some(unsafe { gl.FenceSync(ffi::SYNC_GPU_COMMANDS_COMPLETE, 0) });
+        self.wait_for_write(renderer, gl, egl);
     }
+
+    pub(super) fn update_write(&mut self, renderer: u64, fence: Fence) {
+        *self.write.get_mut().unwrap() = Some((renderer, fence));
+    }
+}
+
+/// Lock a texture that `renderer` is going to change.
+///
+/// Another thread may be drawing with it and have no fence yet. This waits for the end of that frame, and must do so
+/// before it has the lock, as that frame may still need it.
+pub(super) fn lock_for_write(sync: &RwLock<TextureSync>, renderer: u64) -> RwLockWriteGuard<'_, TextureSync> {
+    let unfinished = {
+        let sync = sync.read().unwrap();
+        let reads = sync.reads.lock().unwrap();
+        (reads.iter())
+            .filter(|reads| reads.renderer != renderer && reads.fence.lock().unwrap().is_none())
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    for reads in unfinished {
+        let fence = reads.fence.lock().unwrap();
+        let _ = reads
+            .finished
+            .wait_timeout_while(fence, FRAME_TIMEOUT, |fence| fence.is_none());
+    }
+    sync.write().unwrap()
 }
 
 #[derive(Debug)]
@@ -140,17 +245,6 @@ impl Drop for GlesTextureInternal {
         let _ = self
             .destruction_callback_sender
             .send(CleanupResource::Texture(self.texture));
-        let mut sync = self.sync.write().unwrap();
-        if let Some(sync) = sync.read_sync.get_mut().unwrap().take() {
-            let _ = self
-                .destruction_callback_sender
-                .send(CleanupResource::Sync(sync as *const _));
-        }
-        if let Some(sync) = sync.write_sync.get_mut().unwrap().take() {
-            let _ = self
-                .destruction_callback_sender
-                .send(CleanupResource::Sync(sync as *const _));
-        }
         if let Some(images) = self.egl_images.take() {
             for image in images {
                 let _ = self
