@@ -3490,6 +3490,20 @@ where
             return Err(ExportBufferError::Unsupported);
         }
 
+        // the output transform we are passed is already inverted to represent CW rotation (this is done to match what the
+        // renderer is doing), but drm and the elements actually use/expect CCW rotation. to solve this we just invert
+        // the transform again here.
+        let transform = apply_output_transform(
+            apply_underlying_storage_transform(element.transform(), &underlying_storage),
+            output_transform.invert(),
+        );
+
+        // The planes this is made for can not turn a buffer by 90 or 270 degrees, so do not spend
+        // a framebuffer and tests on it. Buffers the client has turned already are not affected.
+        if swaps_axes(transform) {
+            return Err(ExportBufferError::Unsupported);
+        }
+
         // First we try to find a state in our new states, this is important if
         // we got the same id multiple times. If we can't find it we use the previous
         // state if available
@@ -3559,13 +3573,6 @@ where
 
         let src = element.src();
         let dst = output_transform.transform_rect_in(element_geometry, &output_geometry.size);
-        // the output transform we are passed is already inverted to represent CW rotation (this is done to match what the
-        // renderer is doing), but drm and the elements actually use/expect CCW rotation. to solve this we just invert
-        // the transform again here.
-        let transform = apply_output_transform(
-            apply_underlying_storage_transform(element.transform(), &underlying_storage),
-            output_transform.invert(),
-        );
         let alpha = element.alpha();
         let properties = PlaneProperties {
             src,
@@ -4123,6 +4130,15 @@ fn apply_underlying_storage_transform(
     }
 }
 
+/// Whether width and height change places
+#[inline]
+fn swaps_axes(transform: Transform) -> bool {
+    matches!(
+        transform,
+        Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
+    )
+}
+
 #[inline]
 fn apply_output_transform(transform: Transform, output_transform: Transform) -> Transform {
     match (transform, output_transform) {
@@ -4442,4 +4458,41 @@ fn drm_compositor_is_send() {
 
     is_send::<DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>>(
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_output_transform, swaps_axes};
+    use crate::utils::Transform;
+
+    const ALL: [Transform; 8] = [
+        Transform::Normal,
+        Transform::_90,
+        Transform::_180,
+        Transform::_270,
+        Transform::Flipped,
+        Transform::Flipped90,
+        Transform::Flipped180,
+        Transform::Flipped270,
+    ];
+
+    #[test]
+    fn a_buffer_turned_by_the_client_needs_no_turn() {
+        for transform in ALL {
+            assert_eq!(apply_output_transform(transform, transform), Transform::Normal);
+        }
+    }
+
+    #[test]
+    fn axes_swap_if_only_one_side_is_turned() {
+        for buffer in ALL {
+            for output in ALL {
+                assert_eq!(
+                    swaps_axes(apply_output_transform(buffer, output)),
+                    swaps_axes(buffer) != swaps_axes(output),
+                    "{buffer:?} on {output:?}"
+                );
+            }
+        }
+    }
 }
